@@ -117,7 +117,7 @@ Drag a widget to reorder. The new order is saved as you drag and the neighbours 
 
 ### Multiple monitors
 
-Drag a widget up off the taskbar and it turns into a round bubble showing its icon. Move the bubble onto any taskbar (another monitor's too, when Windows shows taskbars on all displays) and it turns back into the widget, with that taskbar's widgets making room. Release to drop it there. Releasing the bubble anywhere else, or pressing Esc, puts it back where it was.
+Drag a widget up off the taskbar and it turns into a round bubble showing its icon. Move the bubble onto any taskbar (another monitor's too, when Windows shows taskbars on all displays) and it turns back into the widget, with that taskbar's widgets making room. Release to drop it there. Releasing the bubble anywhere above a monitor drops it onto that monitor's taskbar, in the slot nearest the cursor. Pressing Esc, or releasing over a monitor that has no taskbar, sends it back where it was. The widget morphs into the bubble and back, so you can follow where it goes.
 
 - Each taskbar has its own row, packed from its right edge (the tray on the main taskbar, the clock on others). The order file is shared; each row uses the relative order of its own widgets.
 - The chosen monitor is remembered per widget in `%LOCALAPPDATA%\TaskbarWidget\widget-placement.json`. If that monitor goes away the widget moves to the main taskbar after a few seconds, and goes back when the monitor returns.

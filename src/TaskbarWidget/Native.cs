@@ -32,7 +32,7 @@ internal static unsafe class Native
     public static readonly IntPtr HWND_BROADCAST = 0xFFFF;
 
     public const int GWLP_USERDATA = -21;
-    public const uint MONITOR_DEFAULTTONEAREST = 2;
+    public const uint MONITOR_DEFAULTTONULL = 0, MONITOR_DEFAULTTONEAREST = 2;
     public const uint ULW_ALPHA = 2;
     public const uint TME_LEAVE = 2;
     public const int IDC_ARROW = 32512, IDC_SIZEWE = 32644, IDC_SIZEALL = 32646, IDC_HAND = 32649;
@@ -138,6 +138,7 @@ internal static unsafe class Native
 
     [DllImport(U, ExactSpelling = true)] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
     [DllImport(U, ExactSpelling = true)] public static extern IntPtr MonitorFromRect(RECT* rect, uint flags);
+    [DllImport(U, ExactSpelling = true)] public static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
     [DllImport(U, ExactSpelling = true)] public static extern bool GetMonitorInfoW(IntPtr mon, MONITORINFO* mi);
     [DllImport(U, ExactSpelling = true, EntryPoint = "GetMonitorInfoW")] public static extern bool GetMonitorInfoExW(IntPtr mon, MONITORINFOEXW* mi);
     [DllImport(U, ExactSpelling = true)] public static extern uint GetDpiForWindow(IntPtr hwnd);

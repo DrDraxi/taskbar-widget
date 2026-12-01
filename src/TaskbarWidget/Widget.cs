@@ -26,7 +26,8 @@ public sealed class WidgetOptions
 
     /// <summary>
     /// Drag the widget up off the taskbar to pick it up as a bubble, then drop it onto any taskbar,
-    /// including another monitor's. Default true. Needs <see cref="AllowReorder"/>.
+    /// including another monitor's. Releasing the bubble above a monitor drops it onto that monitor's
+    /// taskbar. Default true. Needs <see cref="AllowReorder"/>.
     /// </summary>
     public bool AllowDetach { get; init; } = true;
 
@@ -75,8 +76,14 @@ public sealed unsafe class Widget : IDisposable
     const int SafetyIntervalMs = 1000, TooltipDelayMs = 450;
 
     // Drag bubble (DIPs). The cursor must go DetachMargin above the taskbar to pick the widget up.
-    const float DetachMargin = 24, BubbleWindow = 64, BubbleRadius = 22, BubbleIcon = 26;
+    const float DetachMargin = 24, BubbleRadius = 22, BubbleIcon = 26;
     const string BubbleClassPrefix = "TaskbarWidgetBubble_"; // not a widget-row class: nobody makes room for it
+
+    /// <summary>
+    /// Lift: the widget's box morphs into the bubble under the cursor. Merge: the bubble shrinks back into
+    /// the widget (dragged onto a taskbar). Fly: after the release, the bubble drops onto a taskbar slot.
+    /// </summary>
+    enum BubblePhase { None, Lift, Merge, Fly }
 
     static readonly List<Widget> All = new();
     static IntPtr _fgHook, _locHook;
@@ -122,7 +129,13 @@ public sealed unsafe class Widget : IDisposable
     IntPtr _bubbleHwnd;
     readonly Surface _bubbleSurface = new();
     bool _bubble;             // dragging off the taskbar: the widget is hidden and the bubble follows the cursor
-    float _bubbleAnim;
+    bool _bubbleShown;        // the bubble window is on screen (also while it morphs or flies after the drag)
+    // Bubble morph. Shape 0 = the widget's hover box, 1 = the round bubble; card = the bubble's opacity.
+    BubblePhase _phase;
+    float _phaseP, _phaseDur;
+    double _bubbleCx, _bubbleCy, _fromCx, _fromCy;
+    float _shape, _card, _fromShape, _fromCard, _fromAlpha;
+    float _alpha = 1;         // widget window opacity: it cross-fades with the bubble
     List<string>? _dragOriginalOrder;
     List<string>? _lastPreview;
     long _lastTick;
@@ -480,11 +493,14 @@ public sealed unsafe class Widget : IDisposable
         var pos = new Native.POINT { X = (int)Math.Round(_x), Y = _y };
         var size = new Native.SIZE { cx = _surface.Width, cy = _surface.Height };
         var src = new Native.POINT();
-        var blend = new Native.BLENDFUNCTION { SourceConstantAlpha = 255, AlphaFormat = 1 };
+        var blend = new Native.BLENDFUNCTION { SourceConstantAlpha = (byte)Math.Clamp(MathF.Round(255 * _alpha), 0, 255), AlphaFormat = 1 };
         Native.UpdateLayeredWindow(_hwnd, IntPtr.Zero, &pos, &size, _surface.Hdc, &src, 0, &blend, Native.ULW_ALPHA);
     }
 
     static float Ease(float t) => t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t);
+    static float EaseOut(float t) { t = Math.Clamp(t, 0, 1); float u = 1 - t; return 1 - u * u * u; }
+    static float Ramp(float t, float from, float to) => Math.Clamp((t - from) / (to - from), 0, 1);
+    static float Lerp(float a, float b, float t) => a + (b - a) * t;
 
     // ── Placement ───────────────────────────────────────────────────────
 
@@ -497,7 +513,7 @@ public sealed unsafe class Widget : IDisposable
     void Relayout()
     {
         _relayoutPending = 0;
-        if (_hwnd == IntPtr.Zero || _closing || _dragging) return;
+        if (_hwnd == IntPtr.Zero || _closing || _dragging || _phase == BubblePhase.Fly) return; // the fly re-runs us when it lands
 
         var tb = TaskbarLayout.Query(_device);
         if (_device != null && tb.Device != _device)
@@ -655,15 +671,11 @@ public sealed unsafe class Widget : IDisposable
         for (int i = 0; i < _elemHover.Length; i++)
             repaint |= Step(ref _elemHover[i], i == _hoverIndex && !_dragging ? 1 : 0, dt / 0.14f, ref active);
 
-        if (_bubble && _bubbleAnim < 1)
-        {
-            _bubbleAnim = Math.Min(1, _bubbleAnim + dt / 0.16f);
-            Native.GetCursorPos(out var cur);
-            PaintBubble(cur);
-            if (_bubbleAnim < 1) active = true;
-        }
+        float alpha = _alpha;
+        if (_phase != BubblePhase.None && StepBubble(dt)) active = true;
 
         if (repaint) Paint(); // also presents at the new position
+        else if (_alpha != alpha && _visible) { Present(); moved = false; }
         if (_frameRequested) active = true;
         else if (moved)
             Native.SetWindowPos(_hwnd, IntPtr.Zero, (int)Math.Round(_x), _y, 0, 0,
@@ -841,7 +853,7 @@ public sealed unsafe class Widget : IDisposable
         if (_bubble)
         {
             if (TryTaskbarAt(p, out var target)) LandOn(target, p);
-            else MoveBubble(p);
+            else if (_phase == BubblePhase.None) MoveBubble(p); // while lifting, the animation chases the cursor
             return;
         }
 
@@ -863,6 +875,16 @@ public sealed unsafe class Widget : IDisposable
         return false;
     }
 
+    /// <summary>The usable taskbar on the monitor under <paramref name="p"/> (none if that monitor has no taskbar).</summary>
+    static bool TryTaskbarOnMonitorAt(Native.POINT p, out TaskbarInfo tb)
+    {
+        var mon = Native.MonitorFromPoint(p, Native.MONITOR_DEFAULTTONULL);
+        foreach (var t in TaskbarLayout.QueryAll())
+            if (mon != IntPtr.Zero && t.Monitor == mon && t.Valid && t.OnScreen) { tb = t; return true; }
+        tb = default;
+        return false;
+    }
+
     void DragTo(int cursorX)
     {
         var tb = _tb;
@@ -874,23 +896,7 @@ public sealed unsafe class Widget : IDisposable
         Native.SetWindowPos(_hwnd, IntPtr.Zero, x, _y, 0, 0,
             Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
 
-        // Pick the insertion slot whose centre is nearest ours. Slots come from the deterministic
-        // layout (not from where neighbours currently are mid-animation), so this can't flicker.
-        var order = WidgetOrder.Read();
-        var others = TaskbarLayout.On(tb, TaskbarLayout.RunningWidgets()).Where(w => w.Hwnd != _hwnd)
-            .OrderBy(w => IndexOrMax(order, w.Name)).ThenBy(w => w.Name, StringComparer.Ordinal).ToList();
-
-        float myCenter = x + _width / 2f;
-        int best = 0; float bestDist = float.MaxValue, right = tb.RightEdge;
-        for (int k = 0; k <= others.Count; k++)
-        {
-            float d = MathF.Abs(right - _width / 2f - myCenter);
-            if (d < bestDist) { bestDist = d; best = k; }
-            if (k < others.Count) right -= others[k].Rect.Width;
-        }
-
-        var preview = others.Select(w => w.Name).ToList();
-        preview.Insert(best, _name);
+        var preview = SlotOrder(tb, x + _width / 2f);
         if (_lastPreview == null || !_lastPreview.SequenceEqual(preview))
         {
             _lastPreview = preview;
@@ -899,32 +905,64 @@ public sealed unsafe class Widget : IDisposable
         }
     }
 
+    /// <summary>
+    /// The widget order with us in the slot on <paramref name="tb"/> whose centre is nearest
+    /// <paramref name="center"/>. Slots come from the deterministic layout (not from where neighbours
+    /// currently are mid-animation), so this can't flicker.
+    /// </summary>
+    List<string> SlotOrder(in TaskbarInfo tb, float center)
+    {
+        var order = WidgetOrder.Read();
+        var others = TaskbarLayout.On(tb, TaskbarLayout.RunningWidgets()).Where(w => w.Hwnd != _hwnd)
+            .OrderBy(w => IndexOrMax(order, w.Name)).ThenBy(w => w.Name, StringComparer.Ordinal).ToList();
+
+        int best = 0; float bestDist = float.MaxValue, right = tb.RightEdge;
+        for (int k = 0; k <= others.Count; k++)
+        {
+            float d = MathF.Abs(right - _width / 2f - center);
+            if (d < bestDist) { bestDist = d; best = k; }
+            if (k < others.Count) right -= others[k].Rect.Width;
+        }
+
+        var result = others.Select(w => w.Name).ToList();
+        result.Insert(best, _name);
+        return result;
+    }
+
     static int IndexOrMax(List<string> order, string name) { int i = order.IndexOf(name); return i < 0 ? int.MaxValue : i; }
 
-    /// <summary>Lifts the widget off the taskbar: it hides (neighbours close the gap) and a bubble follows the cursor.</summary>
+    /// <summary>
+    /// Lifts the widget off the taskbar: its box morphs into a bubble under the cursor while the widget fades
+    /// out, then the widget hides (neighbours close the gap).
+    /// </summary>
     void EnterBubble(Native.POINT p)
     {
         EnsureBubbleWindow();
         if (_bubbleHwnd == IntPtr.Zero) { DragTo(p.X); return; } // no bubble: keep reordering
         _bubble = true;
-        _bubbleAnim = 0;
         _hoverIndex = -1;
         _tooltip.Hide();
+        _lastPreview = null;
 
-        PaintBubble(p);
-        Native.ShowWindow(_bubbleHwnd, Native.SW_SHOWNOACTIVATE);
+        if (!_bubbleShown)
+        {
+            // Start invisible, exactly over the widget's box: the bubble grows out of the widget.
+            (_bubbleCx, _bubbleCy) = BoxCenter();
+            _shape = _card = 0;
+            _bubbleShown = true;
+            PaintBubble();
+            Native.ShowWindow(_bubbleHwnd, Native.SW_SHOWNOACTIVATE);
+        }
         Native.SetWindowPos(_bubbleHwnd, Native.HWND_TOPMOST, 0, 0, 0, 0,
             Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         Native.SetCapture(_bubbleHwnd); // the bubble now reports moves and the release
-
-        Native.ShowWindow(_hwnd, Native.SW_HIDE);
-        _visible = false;
-        _lastPreview = null;
-        WidgetOrder.Broadcast();
-        StartAnim();
+        BeginPhase(BubblePhase.Lift, 0.22f);
     }
 
-    /// <summary>Drops the widget onto <paramref name="target"/> mid-drag: it reappears there under the cursor and claims a slot.</summary>
+    /// <summary>
+    /// The bubble was dragged onto <paramref name="target"/>: the widget reappears there under the cursor and
+    /// claims a slot, and the bubble melts back into it.
+    /// </summary>
     void LandOn(in TaskbarInfo target, Native.POINT p)
     {
         if (target.IsPrimary == _secondaryClass) SwitchWindow(target);
@@ -932,6 +970,7 @@ public sealed unsafe class Widget : IDisposable
         if (_hwnd == IntPtr.Zero) return;
 
         Log.Debug($"landing on {target}");
+        _bubble = false;
         _tb = target;
         ApplyMetrics(target);
         _y = target.Rect.Top - _overflow;
@@ -939,26 +978,78 @@ public sealed unsafe class Widget : IDisposable
         int maxX = target.RightEdge - _width;
         _x = _targetX = Math.Clamp(p.X - _dragOffset, Math.Min(target.Rect.Left, maxX), maxX);
         _placed = true;
-        Paint();
+        Paint(); // at the widget's current (faded) opacity; the merge fades it in
         Native.ShowWindow(_hwnd, Native.SW_SHOWNOACTIVATE);
         Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, 0, 0, 0, 0,
             Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         _visible = true;
+        if (_bubbleShown) // keep the bubble above the widget while it merges
+            Native.SetWindowPos(_bubbleHwnd, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         Native.SetCapture(_hwnd);
-        HideBubble();
+        if (_bubbleShown) BeginPhase(BubblePhase.Merge, 0.18f);
+        else HideBubble();
 
         _lastPreview = null;
         DragTo(p.X);            // saves the slot: neighbours on that taskbar make room
         WidgetOrder.Broadcast(); // and the old taskbar's widgets close up
     }
 
-    void HideBubble()
+    /// <summary>
+    /// After a release in the air: the bubble falls onto <paramref name="dest"/>'s slot (already saved in the
+    /// order file) and turns back into the widget. The widget window is shown transparent right away, so the
+    /// neighbours open the gap while the bubble is on its way.
+    /// </summary>
+    void FlyTo(TaskbarInfo dest)
     {
-        _bubble = false;
-        if (_bubbleHwnd != IntPtr.Zero) Native.ShowWindow(_bubbleHwnd, Native.SW_HIDE);
+        if (!dest.Valid || !dest.OnScreen || _bubbleHwnd == IntPtr.Zero)
+        {
+            HideBubble();
+            WidgetOrder.Broadcast();
+            Relayout();
+            return;
+        }
+
+        bool sameWindow = dest.IsPrimary != _secondaryClass && dest.Handle == _owner;
+        if (dest.IsPrimary == _secondaryClass) SwitchWindow(dest);
+        else if (dest.Handle != _owner) Reown(dest.Handle);
+        if (_hwnd == IntPtr.Zero) { HideBubble(); return; }
+
+        Log.Debug($"dropping onto {dest}");
+        _tb = dest;
+        ApplyMetrics(dest);
+        _y = dest.Rect.Top - _overflow;
+        int x = TaskbarLayout.ComputeX(dest, _name, _hwnd, _width);
+        if (!(sameWindow && _visible && (int)Math.Round(_x) == x)) _alpha = 0; // else: still fading out right there
+        _x = _targetX = x;
+        _placed = true;
+        Paint();
+        Native.ShowWindow(_hwnd, Native.SW_SHOWNOACTIVATE);
+        Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, 0, 0, 0, 0,
+            Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+        _visible = true;
+        Native.SetWindowPos(_bubbleHwnd, Native.HWND_TOPMOST, 0, 0, 0, 0,
+            Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+        WidgetOrder.Broadcast();
+
+        var (tx, ty) = BoxCenter();
+        float dist = (float)Math.Sqrt((tx - _bubbleCx) * (tx - _bubbleCx) + (ty - _bubbleCy) * (ty - _bubbleCy)) / _scale;
+        BeginPhase(BubblePhase.Fly, Math.Clamp(0.24f + dist / 2500f, 0.26f, 0.5f));
     }
 
-    /// <summary>Esc, a lost capture, or releasing the bubble in mid-air: put everything back.</summary>
+    void HideBubble()
+    {
+        _bubble = _bubbleShown = false;
+        _phase = BubblePhase.None;
+        if (_bubbleHwnd != IntPtr.Zero) Native.ShowWindow(_bubbleHwnd, Native.SW_HIDE);
+        if (_alpha != 1)
+        {
+            _alpha = 1;
+            if (_visible && _hwnd != IntPtr.Zero && _surface.Width > 0) Present();
+        }
+    }
+
+    /// <summary>Esc, a lost capture, or a release with nowhere to go: put everything back.</summary>
     void CancelDrag()
     {
         if (!_dragging) return;
@@ -975,28 +1066,48 @@ public sealed unsafe class Widget : IDisposable
         if (!_dragging) return;
         bool wasBubble = _bubble;
         _dragging = false;
+        _bubble = false;
         Native.KillTimer(_hwnd, TimerDragKeys);
-        HideBubble();
 
-        if (commit && !wasBubble)
+        if (wasBubble && _bubbleShown && _bubbleHwnd != IntPtr.Zero)
         {
-            // Dropped on a taskbar: that's now home (null = main taskbar).
-            string? device = _tb.IsPrimary ? null : _tb.Device;
-            if (device != _device)
+            // Released in the air: fall onto the taskbar of the monitor under the cursor, in the slot nearest
+            // the cursor. Cancelled, or that monitor has no taskbar: fly back home.
+            Native.GetCursorPos(out var p);
+            TaskbarInfo dest;
+            if (commit && TryTaskbarOnMonitorAt(p, out dest))
             {
-                _device = device;
-                WidgetPlacement.Set(_name, device);
-                Log.Write($"Moved to {_tb}");
+                WidgetOrder.Save(SlotOrder(dest, p.X));
+                SetHome(dest);
             }
+            else
+            {
+                if (_dragOriginalOrder != null) WidgetOrder.Save(_dragOriginalOrder);
+                dest = TaskbarLayout.Query(_device);
+            }
+            _dragOriginalOrder = null;
+            _lastPreview = null;
+            FlyTo(dest);
+            return;
         }
+
+        if (_phase != BubblePhase.Merge) HideBubble(); // a merge finishes on its own, following the widget
+        if (commit && !wasBubble) SetHome(_tb); // dropped on a taskbar: that's now home
         else if (_dragOriginalOrder != null)
-        {
             WidgetOrder.Save(_dragOriginalOrder); // cancelled: the old order, and Relayout takes us home
-        }
         _dragOriginalOrder = null;
         _lastPreview = null;
         WidgetOrder.Broadcast();
         Relayout(); // glide into the final slot (switching taskbar/window class back if cancelled)
+    }
+
+    void SetHome(in TaskbarInfo tb)
+    {
+        string? device = tb.IsPrimary ? null : tb.Device; // null = main taskbar
+        if (device == _device) return;
+        _device = device;
+        WidgetPlacement.Set(_name, device);
+        Log.Write($"Moved to {tb}");
     }
 
     // ── Drag bubble ─────────────────────────────────────────────────────
@@ -1009,38 +1120,130 @@ public sealed unsafe class Widget : IDisposable
             IntPtr.Zero, BubbleProc);
     }
 
+    /// <summary>Screen centre of the widget's hover box: where the bubble starts and ends its morph.</summary>
+    (double X, double Y) BoxCenter() => (_x + _width / 2.0, _y + _overflow + _height / 2.0);
+
+    void BeginPhase(BubblePhase phase, float duration)
+    {
+        _phase = phase;
+        _phaseP = 0;
+        _phaseDur = duration;
+        _fromCx = _bubbleCx; _fromCy = _bubbleCy;
+        _fromShape = _shape; _fromCard = _card; _fromAlpha = _alpha;
+        StartAnim();
+    }
+
+    /// <summary>Advances the bubble morph by <paramref name="dt"/> seconds. Returns true while it's still running.</summary>
+    bool StepBubble(float dt)
+    {
+        _phaseP = Math.Min(1, _phaseP + dt / _phaseDur);
+        float p = _phaseP, move;
+        double tx, ty;
+        switch (_phase)
+        {
+            case BubblePhase.Lift: // box → bubble, chasing the cursor; the widget fades out underneath
+                Native.GetCursorPos(out var c);
+                (tx, ty) = (c.X, c.Y);
+                move = EaseOut(p);
+                _shape = Lerp(_fromShape, 1, move);
+                _card = Lerp(_fromCard, 1, Ramp(p, 0, 0.35f));
+                _alpha = Lerp(_fromAlpha, 0, Ramp(p, 0.1f, 0.5f));
+                if (_visible && _alpha <= 0)
+                {
+                    // Fully covered by the bubble: hide, and the neighbours close the gap.
+                    Native.ShowWindow(_hwnd, Native.SW_HIDE);
+                    _visible = false;
+                    WidgetOrder.Broadcast();
+                }
+                break;
+            case BubblePhase.Merge: // bubble → box of the widget being dragged along the taskbar
+                (tx, ty) = BoxCenter();
+                move = EaseOut(p);
+                _shape = Lerp(_fromShape, 0, move);
+                _card = Lerp(_fromCard, 0, Ramp(p, 0.3f, 1));
+                _alpha = Lerp(_fromAlpha, 1, Ramp(p, 0, 0.6f));
+                break;
+            default: // Fly: fall to the slot, flatten into the box near the end, then cross-fade to the widget
+                (tx, ty) = BoxCenter();
+                move = Ease(p);
+                _shape = Lerp(_fromShape, 0, Ease(Ramp(p, 0.45f, 1)));
+                _card = Lerp(_fromCard, 0, Ramp(p, 0.7f, 1));
+                _alpha = Lerp(_fromAlpha, 1, Ramp(p, 0.55f, 0.9f));
+                break;
+        }
+        _bubbleCx = _fromCx + (tx - _fromCx) * move;
+        _bubbleCy = _fromCy + (ty - _fromCy) * move;
+        PaintBubble();
+        if (p < 1) return true;
+
+        var done = _phase;
+        _phase = BubblePhase.None;
+        if (done == BubblePhase.Merge) HideBubble();
+        else if (done == BubblePhase.Fly)
+        {
+            HideBubble();
+            Paint();
+            Relayout(); // settle: the neighbours may have moved while we flew
+        }
+        return false;
+    }
+
     void MoveBubble(Native.POINT p)
     {
-        int size = _bubbleSurface.Width;
-        Native.SetWindowPos(_bubbleHwnd, IntPtr.Zero, p.X - size / 2, p.Y - size / 2, 0, 0,
+        _bubbleCx = p.X; _bubbleCy = p.Y;
+        Native.SetWindowPos(_bubbleHwnd, IntPtr.Zero,
+            (int)Math.Round(p.X - _bubbleSurface.Width / 2.0), (int)Math.Round(p.Y - _bubbleSurface.Height / 2.0), 0, 0,
             Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
     }
 
-    void PaintBubble(Native.POINT p)
+    /// <summary>
+    /// Draws the bubble at its current morph: a rounded rect between the widget's hover box (shape 0) and the
+    /// round bubble (shape 1), centred on (_bubbleCx, _bubbleCy).
+    /// </summary>
+    void PaintBubble()
     {
         if (_bubbleHwnd == IntPtr.Zero) return;
         var theme = Theme.Current;
-        float s = _scale;
-        int size = (int)MathF.Ceiling(BubbleWindow * s);
-        float c = size / 2f, e = Ease(_bubbleAnim);
-        float r = BubbleRadius * s * (0.86f + 0.14f * e);
+        float s = _scale, t = Math.Clamp(_shape, 0, 1), card = Math.Clamp(_card, 0, 1);
+        float r = BubbleRadius * s;
+        float bw = Math.Max(2, _width - 2 * InsetX * s), bh = Math.Max(2, _height - 2 * InsetY * s);
+        float w = Lerp(bw, 2 * r, t), h = Lerp(bh, 2 * r, t);
+        float rad = Math.Min(Lerp(HoverRadius * s, r, t), Math.Min(w, h) / 2);
+        float pad = 12 * s;
+        // Sized for both ends of the morph, so the surface isn't reallocated every frame.
+        int winW = (int)MathF.Ceiling(Math.Max(bw, 2 * r) + 2 * pad), winH = (int)MathF.Ceiling(Math.Max(bh, 2 * r) + 2 * pad);
+        float cx = winW / 2f, cy = winH / 2f;
+        var box = new RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2);
 
-        _bubbleSurface.EnsureSize(size, size);
+        _bubbleSurface.EnsureSize(winW, winH);
         _bubbleSurface.Begin(hitAlpha: false);
-        for (int i = 5; i >= 1; i--) // soft drop shadow
-            _bubbleSurface.FillEllipse(c, c + 2 * s, r + i * 1.6f * s, r + i * 1.6f * s, Color.Argb((byte)(10 * e), 0, 0, 0));
-        _bubbleSurface.FillEllipse(c, c, r, r, theme.TooltipBackground);
+        float shadow = card * t; // the shadow grows as it lifts off
+        if (shadow > 0.01f)
+            for (int i = 5; i >= 1; i--)
+            {
+                float g = i * 1.6f * s;
+                _bubbleSurface.FillRoundRect(new RectF(box.L - g, box.T - g + 2 * s, box.R + g, box.B + g + 2 * s), rad + g,
+                    Color.Argb((byte)(10 * shadow), 0, 0, 0));
+            }
+        _bubbleSurface.FillRoundRect(box, rad, theme.TooltipBackground.WithOpacity(card));
         float hb = 0.5f * MathF.Max(1, MathF.Round(s));
-        _bubbleSurface.StrokeEllipse(c, c, r - hb, r - hb, theme.TooltipBorder, hb * 2);
+        _bubbleSurface.StrokeRoundRect(new RectF(box.L + hb, box.T + hb, box.R - hb, box.B - hb), Math.Max(0, rad - hb),
+            theme.TooltipBorder.WithOpacity(card), hb * 2);
 
-        var g = new Graphics(s, theme) { Surface = _bubbleSurface };
-        g.OriginX = g.OriginY = MathF.Round(c - BubbleIcon * s / 2);
-        try { DrawBubbleIcon(g, BubbleIcon, 0.4f + 0.6f * e); }
-        catch (Exception ex) { Log.Write($"Bubble icon failed: {ex.Message}"); }
+        float iconOpacity = card * Ramp(t, 0.35f, 1);
+        if (iconOpacity > 0.01f)
+        {
+            float iconSize = BubbleIcon * (0.75f + 0.25f * t);
+            var g = new Graphics(s, theme) { Surface = _bubbleSurface };
+            g.OriginX = MathF.Round(cx - iconSize * s / 2);
+            g.OriginY = MathF.Round(cy - iconSize * s / 2);
+            try { DrawBubbleIcon(g, iconSize, iconOpacity); }
+            catch (Exception ex) { Log.Write($"Bubble icon failed: {ex.Message}"); }
+        }
         _bubbleSurface.End();
 
-        var pos = new Native.POINT { X = p.X - size / 2, Y = p.Y - size / 2 };
-        var sz = new Native.SIZE { cx = size, cy = size };
+        var pos = new Native.POINT { X = (int)Math.Round(_bubbleCx - winW / 2.0), Y = (int)Math.Round(_bubbleCy - winH / 2.0) };
+        var sz = new Native.SIZE { cx = winW, cy = winH };
         var src = new Native.POINT();
         var blend = new Native.BLENDFUNCTION { SourceConstantAlpha = 255, AlphaFormat = 1 };
         Native.UpdateLayeredWindow(_bubbleHwnd, IntPtr.Zero, &pos, &sz, _bubbleSurface.Hdc, &src, 0, &blend, Native.ULW_ALPHA);
@@ -1048,7 +1251,7 @@ public sealed unsafe class Widget : IDisposable
 
     void DrawBubbleIcon(Graphics g, float size, float opacity)
     {
-        if (_options.DrawIcon != null) { _options.DrawIcon(g, size); return; }
+        if (_options.DrawIcon != null) { if (opacity > 0.5f) _options.DrawIcon(g, size); return; } // can't fade a custom icon
 
         var img = _options.Icon ?? _elements.FirstOrDefault(el => el.Image != null)?.Image;
         if (img != null)
@@ -1073,7 +1276,13 @@ public sealed unsafe class Widget : IDisposable
                 if (_dragging) DragMove();
                 return 0;
             case Native.WM_LBUTTONUP:
-                CancelDrag(); // released in mid-air: back to where it started
+                if (_dragging)
+                {
+                    // Released in the air: the bubble drops onto the taskbar of the monitor it's over.
+                    _mouseDown = _mouseInside = false;
+                    _pressIndex = _hoverIndex = -1;
+                    EndDrag(commit: true);
+                }
                 Native.ReleaseCapture();
                 return 0;
             case Native.WM_MOUSEACTIVATE: return Native.MA_NOACTIVATE;
@@ -1084,7 +1293,7 @@ public sealed unsafe class Widget : IDisposable
                 Native.SetCursor(Native.LoadCursorW(IntPtr.Zero, Native.IDC_SIZEALL));
                 return 1;
             case Native.WM_DESTROY:
-                if (hwnd == _bubbleHwnd) { _bubbleHwnd = IntPtr.Zero; _bubble = false; }
+                if (hwnd == _bubbleHwnd) { _bubbleHwnd = IntPtr.Zero; _bubble = _bubbleShown = false; _phase = BubblePhase.None; _alpha = 1; }
                 return 0;
         }
         return Native.DefWindowProcW(hwnd, msg, w, l);
