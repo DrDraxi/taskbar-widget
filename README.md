@@ -2,6 +2,10 @@
 
 A tiny toolkit for putting your own widgets on the Windows 11 taskbar. Rendering uses Direct2D/DirectWrite into a per-pixel-alpha layered window, and apps compile to a single ~2 MB native exe with .NET NativeAOT.
 
+![SystemWidget, PragueTramWidget and RedBullWidget on the taskbar](docs/screenshot.png)
+
+Widgets built with it: [SystemWidget](https://github.com/DrDraxi/system-widget), [SessionsWidget](https://github.com/DrDraxi/sessions-widget), [PragueTramWidget](https://github.com/DrDraxi/prague-tram-widget) and [RedBullWidget](https://github.com/DrDraxi/redbull-widget).
+
 - **Looks native**: anti-aliased shapes and text, Windows 11 hover pill, rounded tooltips with a soft shadow, dark-mode context menus. It follows the taskbar's light/dark setting live.
 - **Lightweight**: no runtime to unpack, no timers while idle, event-driven repositioning. Typical widget: ~7 MB private memory and 0 % CPU at idle.
 - **Robust positioning**: several widget processes share the taskbar without fighting. See [How positioning works](#how-positioning-works).
