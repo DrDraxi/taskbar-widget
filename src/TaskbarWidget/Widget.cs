@@ -73,7 +73,7 @@ public sealed unsafe class Widget : IDisposable
     const uint WM_INVALIDATE = Native.WM_APP + 1, WM_RELAYOUT = Native.WM_APP + 2, WM_INVOKE = Native.WM_APP + 3;
     const uint WM_THREAD_RECREATE = Native.WM_APP + 9; // posted to the thread when a window dies unexpectedly
     const int TimerAnim = 1, TimerSafety = 2, TimerTooltip = 3, TimerDragKeys = 4, TimerUserBase = 100;
-    const int SafetyIntervalMs = 1000, TooltipDelayMs = 450;
+    const int SafetyIntervalMs = 1000, TooltipDelayMs = 450, FlyoutDelayMs = 120;
 
     // Drag bubble (DIPs). The cursor must go DetachMargin above the taskbar to pick the widget up.
     const float DetachMargin = 24, BubbleRadius = 22, BubbleIcon = 26;
@@ -717,16 +717,28 @@ public sealed unsafe class Widget : IDisposable
         return (_ui?.TooltipTitle, _ui?.TooltipBody);
     }
 
+    Element? HoveredFlyout() =>
+        _hoverIndex >= 0 && _hoverIndex < _elements.Count && _elements[_hoverIndex].FlyoutDraw != null ? _elements[_hoverIndex] : null;
+
     void ShowTooltip()
     {
         if (!_mouseInside || _dragging || _mouseDown || !_visible) return;
-        var (title, body) = CurrentTooltip();
         float s = _scale;
         var anchor = new Native.RECT
         {
             Left = (int)Math.Round(_x + InsetX * s), Right = (int)Math.Round(_x + _width - InsetX * s),
             Top = _overflow > 0 ? _y : _y + (int)(InsetY * s), Bottom = _y + _overflow + _height,
         };
+        if (HoveredFlyout() is { } fe)
+        {
+            // Anchored to the element, so the card rises out of it.
+            float ox = (InsetX + Padding) * s;
+            anchor.Left = (int)Math.Round(_x + ox + fe.X * s);
+            anchor.Right = (int)Math.Round(_x + ox + (fe.X + fe.Width) * s);
+            _tooltip.ShowFlyout(_hwnd, anchor, fe.FlyoutWidth, fe.FlyoutHeight, fe.FlyoutDraw!, s, Theme.Current);
+            return;
+        }
+        var (title, body) = CurrentTooltip();
         _tooltip.Show(_hwnd, anchor, title, body, s, Theme.Current);
     }
 
@@ -766,6 +778,8 @@ public sealed unsafe class Widget : IDisposable
             _hoverIndex = idx;
             StartAnim();
             if (_tooltip.IsVisible) ShowTooltip(); // update in place
+            else if (HoveredFlyout() != null && !_mouseDown)
+                Native.SetTimer(_hwnd, TimerTooltip, FlyoutDelayMs, IntPtr.Zero); // flyouts open quicker than tooltips
         }
     }
 

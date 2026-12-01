@@ -61,16 +61,30 @@ public sealed class Element
     internal bool IsSpacer;
     internal Action? Click, RightClick;
     internal string? TipTitle, TipBody;
+    internal float FlyoutWidth, FlyoutHeight;
+    internal Action<Graphics>? FlyoutDraw;
     internal float X; // assigned by layout (DIPs from content origin)
     internal WidgetImage? Image; // set for Ui.Image elements (fallback icon for the drag bubble)
 
     internal Element(float w, float h, Action<Graphics, ElementState>? draw) { Width = w; Height = h; Draw = draw; }
 
-    internal bool Interactive => Click != null || RightClick != null || TipTitle != null || TipBody != null;
+    internal bool Interactive => Click != null || RightClick != null || TipTitle != null || TipBody != null || FlyoutDraw != null;
 
     public Element OnClick(Action handler) { Click = handler; return this; }
     public Element OnRightClick(Action handler) { RightClick = handler; return this; }
     public Element Tooltip(string title, string? body = null) { TipTitle = title; TipBody = body; return this; }
+
+    /// <summary>
+    /// A custom-drawn hover card for this element, in place of a text tooltip. It opens quickly, expands up
+    /// out of the element, and redraws in place whenever the widget is invalidated (so it can show live data).
+    /// <paramref name="draw"/> draws the card's content into a <paramref name="width"/>×<paramref name="height"/>
+    /// DIP box at (0, 0); the card's background, border and shadow are drawn for you.
+    /// </summary>
+    public Element Flyout(float width, float height, Action<Graphics> draw)
+    {
+        FlyoutWidth = width; FlyoutHeight = height; FlyoutDraw = draw;
+        return this;
+    }
 }
 
 /// <summary>Builder for the widget's right-click menu (native Win32 menu, follows dark mode).</summary>

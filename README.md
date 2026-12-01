@@ -87,6 +87,8 @@ Right-click runs the element's or widget's `OnRightClick` handler if there is on
 
 Elements return an `Element` you can chain `.OnClick()`, `.OnRightClick()` and `.Tooltip()` onto.
 
+`.Flyout(w, h, g => ...)` gives an element a custom-drawn hover card instead of a text tooltip: it opens quickly, expands upwards out of the element, and redraws in place on every `Invalidate()`, so it can show live data. You draw the content into a `w`×`h` DIP box; the card's background, border and shadow are drawn for you.
+
 ### `Graphics` (custom draw)
 
 `FillRect`, `FillRoundRect`, `StrokeRoundRect`, `FillCircle`, `FillEllipse`, `StrokeCircle`, `Line` (round caps), `Image`, `Text`, `MeasureText`, `Pixels`, `Theme`, `Scale`, `Time`, `RequestFrame()`.

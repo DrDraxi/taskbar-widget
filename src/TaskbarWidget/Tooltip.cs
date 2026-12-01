@@ -1,6 +1,9 @@
 namespace TaskbarWidget;
 
-/// <summary>Windows 11 style tooltip: rounded, bordered, soft shadow, fades and slides in above the taskbar.</summary>
+/// <summary>
+/// Windows 11 style tooltip: rounded, bordered, soft shadow, fades and slides in above the taskbar.
+/// Also hosts flyouts (custom-drawn hover cards), which expand upwards out of their element.
+/// </summary>
 internal sealed unsafe class Tooltip : IDisposable
 {
     const string ClassName = "TaskbarWidget.Tooltip"; // must NOT use the widget class prefix
@@ -11,6 +14,8 @@ internal sealed unsafe class Tooltip : IDisposable
     IntPtr _hwnd, _owner;
     readonly Surface _surface = new();
     string? _title, _body;
+    Action<Graphics>? _flyDraw; // set while showing a flyout instead of text
+    float _flyW, _flyH;
     float _scale = 1;
     int _x, _y; // final (settled) window position
     float _progress; // 0 hidden … 1 shown
@@ -26,10 +31,25 @@ internal sealed unsafe class Tooltip : IDisposable
         EnsureWindow(owner);
         if (_hwnd == IntPtr.Zero) return;
 
-        bool contentChanged = title != _title || body != _body || scale != _scale;
-        _title = title; _body = body; _scale = scale;
+        bool contentChanged = _flyDraw != null || title != _title || body != _body || scale != _scale;
+        _title = title; _body = body; _scale = scale; _flyDraw = null;
         if (contentChanged || !_showing || _progress == 0) Render(anchor, theme);
+        Reveal();
+    }
 
+    /// <summary>Shows (or redraws in place) a custom-drawn card of <paramref name="w"/>×<paramref name="h"/> DIPs above <paramref name="anchor"/>.</summary>
+    public void ShowFlyout(IntPtr owner, Native.RECT anchor, float w, float h, Action<Graphics> draw, float scale, Theme theme)
+    {
+        EnsureWindow(owner);
+        if (_hwnd == IntPtr.Zero) return;
+        _title = _body = null;
+        _flyDraw = draw; _flyW = w; _flyH = h; _scale = scale;
+        Render(anchor, theme); // always: flyouts show live data
+        Reveal();
+    }
+
+    void Reveal()
+    {
         if (!_showing)
         {
             _showing = true;
@@ -70,13 +90,14 @@ internal sealed unsafe class Tooltip : IDisposable
         try
         {
             float textW = 0, titleH = 0, bodyH = 0;
-            if (!string.IsNullOrEmpty(_title))
+            if (_flyDraw != null) { textW = _flyW * s; titleH = _flyH * s; }
+            else if (!string.IsNullOrEmpty(_title))
             {
                 titleLayout = D2D.CreateLayout(_title, D2D.TextFormat(12.5f * s, 600), maxW, wrap: true);
                 var m = D2D.Metrics(titleLayout);
                 textW = Math.Max(textW, m.Width); titleH = m.Height;
             }
-            if (!string.IsNullOrEmpty(_body))
+            if (_flyDraw == null && !string.IsNullOrEmpty(_body))
             {
                 bodyLayout = D2D.CreateLayout(_body, D2D.TextFormat(12f * s, 400), maxW, wrap: true);
                 var m = D2D.Metrics(bodyLayout);
@@ -123,6 +144,12 @@ internal sealed unsafe class Tooltip : IDisposable
             _surface.StrokeRoundRect(new RectF(box.L + hb, box.T + hb, box.R - hb, box.B - hb), r, theme.TooltipBorder, hb * 2);
 
             float tx = MathF.Round(box.L + PadX * s), ty = MathF.Round(box.T + PadY * s);
+            if (_flyDraw != null)
+            {
+                var g = new Graphics(s, theme) { Surface = _surface, OriginX = tx, OriginY = ty };
+                try { _flyDraw(g); }
+                catch (Exception ex) { Log.Write($"Flyout draw failed: {ex.Message}"); }
+            }
             if (titleLayout != 0) _surface.DrawLayout(titleLayout, tx, ty, theme.Text);
             if (bodyLayout != 0)
                 _surface.DrawLayout(bodyLayout, tx, MathF.Round(ty + titleH + gap), titleLayout != 0 ? theme.TextSecondary : theme.Text);
@@ -143,6 +170,14 @@ internal sealed unsafe class Tooltip : IDisposable
         var pos = new Native.POINT { X = _x, Y = _y + (int)MathF.Round((1 - eased) * Slide * _scale) };
         var size = new Native.SIZE { cx = _surface.Width, cy = _surface.Height };
         var src = new Native.POINT();
+        if (_flyDraw != null && eased < 1)
+        {
+            // Flyouts expand upwards out of their element: only the bottom part is shown at first.
+            int visible = Math.Max(1, (int)MathF.Round(_surface.Height * (0.3f + 0.7f * eased)));
+            src.Y = _surface.Height - visible;
+            pos.Y = _y + src.Y;
+            size.cy = visible;
+        }
         var blend = new Native.BLENDFUNCTION { SourceConstantAlpha = (byte)MathF.Round(eased * 255), AlphaFormat = 1 };
         Native.UpdateLayeredWindow(_hwnd, IntPtr.Zero, &pos, &size, _surface.Hdc, &src, 0, &blend, Native.ULW_ALPHA);
     }
