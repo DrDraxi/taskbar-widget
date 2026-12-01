@@ -16,6 +16,38 @@ public static class AppKit
         return dir;
     }
 
+    /// <summary>
+    /// %LOCALAPPDATA%\&lt;appName&gt; for an app that used to be called <paramref name="previousName"/>: the first
+    /// time, the old folder's contents are copied over (the old folder is left alone, as a backup).
+    /// </summary>
+    public static string DataDir(string appName, string previousName)
+    {
+        var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string dir = Path.Combine(root, appName), old = Path.Combine(root, previousName);
+        if (!Directory.Exists(dir) && Directory.Exists(old))
+        {
+            // Copy into a temp folder and rename it at the end, so a failed copy is retried next time.
+            var tmp = dir + ".migrating";
+            try
+            {
+                if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+                CopyDirectory(old, tmp);
+                Directory.Move(tmp, dir);
+                Log.Write($"Copied settings from {old}");
+            }
+            catch (Exception ex) { Log.Write($"Copying settings from {old} failed: {ex.Message}"); }
+        }
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    static void CopyDirectory(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (var f in Directory.GetFiles(from)) File.Copy(f, Path.Combine(to, Path.GetFileName(f)));
+        foreach (var d in Directory.GetDirectories(from)) CopyDirectory(d, Path.Combine(to, Path.GetFileName(d)));
+    }
+
     /// <summary>Adds/removes the app from HKCU\...\Run, always refreshing the path (the exe may have moved).</summary>
     public static void SetStartWithWindows(string appName, bool enabled)
     {

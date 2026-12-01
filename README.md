@@ -103,7 +103,7 @@ Elements return an `Element` you can chain `.OnClick()`, `.OnRightClick()` and `
 
 - `Http.Get / PostJson / Send`: blocking WinHTTP client. Call it from a background thread, then `widget.Post(...)` the result back.
 - `JsonConfig`: case-insensitive config file access that keeps unknown keys when saving, and never overwrites a file it couldn't parse.
-- `AppKit.DataDir`, `AppKit.SetStartWithWindows`, `AppKit.Env` (`.env` lookup), `AppKit.Open`, `AppKit.WriteAllTextAtomic`.
+- `AppKit.DataDir(name)` (or `DataDir(name, previousName)` for a renamed app: the old folder is copied over on first use), `AppKit.SetStartWithWindows`, `AppKit.Env` (`.env` lookup), `AppKit.Open`, `AppKit.WriteAllTextAtomic`.
 
 ## How positioning works
 
