@@ -23,6 +23,24 @@ public sealed class WidgetOptions
 
     /// <summary>Items for the widget's context menu. "Exit" is always appended.</summary>
     public Action<MenuBuilder>? Menu { get; init; }
+
+    /// <summary>
+    /// Drag the widget up off the taskbar to pick it up as a bubble, then drop it onto any taskbar,
+    /// including another monitor's. Default true. Needs <see cref="AllowReorder"/>.
+    /// </summary>
+    public bool AllowDetach { get; init; } = true;
+
+    /// <summary>
+    /// Icon shown in the drag bubble. Defaults to the widget's first <see cref="Ui.Image"/>, or the
+    /// first letter of its name.
+    /// </summary>
+    public WidgetImage? Icon { get; init; }
+
+    /// <summary>
+    /// Draws the drag bubble's icon yourself: <c>(g, size)</c> draws into a <c>size</c>×<c>size</c> DIP
+    /// box at (0, 0). Takes precedence over <see cref="Icon"/>.
+    /// </summary>
+    public Action<Graphics, float>? DrawIcon { get; init; }
 }
 
 /// <summary>Which modifier + right-click always opens the widget menu.</summary>
@@ -53,8 +71,12 @@ public sealed unsafe class Widget : IDisposable
 
     const uint WM_INVALIDATE = Native.WM_APP + 1, WM_RELAYOUT = Native.WM_APP + 2, WM_INVOKE = Native.WM_APP + 3;
     const uint WM_THREAD_RECREATE = Native.WM_APP + 9; // posted to the thread when a window dies unexpectedly
-    const int TimerAnim = 1, TimerSafety = 2, TimerTooltip = 3, TimerUserBase = 100;
+    const int TimerAnim = 1, TimerSafety = 2, TimerTooltip = 3, TimerDragKeys = 4, TimerUserBase = 100;
     const int SafetyIntervalMs = 1000, TooltipDelayMs = 450;
+
+    // Drag bubble (DIPs). The cursor must go DetachMargin above the taskbar to pick the widget up.
+    const float DetachMargin = 24, BubbleWindow = 64, BubbleRadius = 22, BubbleIcon = 26;
+    const string BubbleClassPrefix = "TaskbarWidgetBubble_"; // not a widget-row class: nobody makes room for it
 
     static readonly List<Widget> All = new();
     static IntPtr _fgHook, _locHook;
@@ -84,6 +106,9 @@ public sealed unsafe class Widget : IDisposable
     bool _frameRequested;
 
     // Placement
+    string? _device;          // monitor the widget lives on (null = main taskbar), from WidgetPlacement
+    bool _secondaryClass;     // the window uses TaskbarLayout.SecondaryClassPrefix
+    long _homeMissingSince;   // our monitor's taskbar vanished at this tick (0 = it's there)
     TaskbarInfo _tb;
     double _x;
     int _targetX, _y;
@@ -94,6 +119,10 @@ public sealed unsafe class Widget : IDisposable
     int _hoverIndex = -1, _pressIndex = -1;
     float _hoverAnim, _pressAnim;
     int _downScreenX, _dragOffset;
+    IntPtr _bubbleHwnd;
+    readonly Surface _bubbleSurface = new();
+    bool _bubble;             // dragging off the taskbar: the widget is hidden and the bubble follows the cursor
+    float _bubbleAnim;
     List<string>? _dragOriginalOrder;
     List<string>? _lastPreview;
     long _lastTick;
@@ -108,6 +137,7 @@ public sealed unsafe class Widget : IDisposable
     }
 
     public string Name => _name;
+    /// <summary>The widget's window. It changes when the widget moves between the main and a secondary taskbar.</summary>
     public IntPtr Handle => _hwnd;
     public float Scale => _scale;
     public Theme Theme => Theme.Current;
@@ -132,8 +162,10 @@ public sealed unsafe class Widget : IDisposable
         EnsureProcessInit();
         All.Add(this);
         WidgetOrder.EnsureRegistered(_name);
+        _device = WidgetPlacement.Get(_name);
 
-        var tb = TaskbarLayout.Query();
+        var tb = TaskbarLayout.Query(_device);
+        _secondaryClass = !tb.IsPrimary;
         CreateWindow(tb.Valid ? tb.Handle : IntPtr.Zero);
         if (_hwnd == IntPtr.Zero) throw new InvalidOperationException("Could not create the widget window");
         Log.Write($"Started. {tb}");
@@ -228,9 +260,12 @@ public sealed unsafe class Widget : IDisposable
         _disposed = true;
         _closing = true;
         _tooltip.Dispose();
+        if (_bubbleHwnd != IntPtr.Zero && Native.IsWindow(_bubbleHwnd)) Native.DestroyWindow(_bubbleHwnd);
+        _bubbleHwnd = IntPtr.Zero;
         if (_hwnd != IntPtr.Zero && Native.IsWindow(_hwnd)) Native.DestroyWindow(_hwnd);
         _hwnd = IntPtr.Zero;
         _surface.Dispose();
+        _bubbleSurface.Dispose();
         All.Remove(this);
         WidgetOrder.Broadcast(); // neighbours close the gap
         if (All.Count == 0) RemoveHooks();
@@ -302,27 +337,31 @@ public sealed unsafe class Widget : IDisposable
         catch { }
     }
 
-    void CreateWindow(IntPtr owner)
+    void CreateWindow(IntPtr owner, bool resetInput = true)
     {
+        // Widgets on a secondary taskbar use their own class so older library versions (which pack every
+        // TaskbarWidget_ window onto the main taskbar) don't leave a gap for them.
+        string cls = (_secondaryClass ? TaskbarLayout.SecondaryClassPrefix : TaskbarLayout.ClassPrefix) + _name;
+        const uint exStyle = Native.WS_EX_LAYERED | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TOPMOST | Native.WS_EX_NOACTIVATE;
         _owner = owner;
-        _hwnd = Win32Window.Create(TaskbarLayout.ClassPrefix + _name,
-            Native.WS_EX_LAYERED | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TOPMOST | Native.WS_EX_NOACTIVATE,
-            owner, WndProc);
+        _hwnd = Win32Window.Create(cls, exStyle, owner, WndProc);
         if (_hwnd == IntPtr.Zero && owner != IntPtr.Zero)
         {
             // The owner may be a taskbar that is being torn down; try unowned, re-own later.
             _owner = IntPtr.Zero;
-            _hwnd = Win32Window.Create(TaskbarLayout.ClassPrefix + _name,
-                Native.WS_EX_LAYERED | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TOPMOST | Native.WS_EX_NOACTIVATE,
-                IntPtr.Zero, WndProc);
+            _hwnd = Win32Window.Create(cls, exStyle, IntPtr.Zero, WndProc);
         }
         if (_hwnd == IntPtr.Zero) { Log.Write("CreateWindowEx failed; will retry."); return; }
 
         // Fresh window: forget per-window state. Messages posted to a dead window were lost, so
         // clear the coalescing flags and re-post anything outstanding.
         _placed = _visible = false;
-        _mouseInside = _mouseDown = _dragging = false;
-        _pressIndex = _hoverIndex = -1;
+        if (resetInput)
+        {
+            _mouseInside = _mouseDown = _dragging = _bubble = false;
+            _pressIndex = _hoverIndex = -1;
+        }
+        else if (_dragging) Native.SetTimer(_hwnd, TimerDragKeys, 50, IntPtr.Zero);
         _invalidatePending = _relayoutPending = 0;
         Native.SetTimer(_hwnd, TimerSafety, SafetyIntervalMs, IntPtr.Zero);
         foreach (var (id, t) in _timers) Native.SetTimer(_hwnd, id, t.Ms, IntPtr.Zero);
@@ -335,7 +374,9 @@ public sealed unsafe class Widget : IDisposable
     {
         if (_closing || _disposed || (_hwnd != IntPtr.Zero && Native.IsWindow(_hwnd))) return;
         Log.Write("Widget window was destroyed (explorer restart?); recreating.");
-        var tb = TaskbarLayout.Query();
+        HideBubble();
+        var tb = TaskbarLayout.Query(_device);
+        _secondaryClass = !tb.IsPrimary;
         CreateWindow(tb.Valid ? tb.Handle : IntPtr.Zero);
         if (_hwnd == IntPtr.Zero) return; // watchdog retries
         Rebuild();
@@ -458,7 +499,21 @@ public sealed unsafe class Widget : IDisposable
         _relayoutPending = 0;
         if (_hwnd == IntPtr.Zero || _closing || _dragging) return;
 
-        var tb = TaskbarLayout.Query();
+        var tb = TaskbarLayout.Query(_device);
+        if (_device != null && tb.Device != _device)
+        {
+            // Our monitor's taskbar is gone. Give it a few seconds (explorer restarts recreate the main
+            // taskbar first), then fall back to the main taskbar until it comes back.
+            long now = Environment.TickCount64;
+            if (_homeMissingSince == 0) _homeMissingSince = now;
+            if (now - _homeMissingSince < 5000) { SetVisible(false); return; }
+        }
+        else _homeMissingSince = 0;
+
+        // Moving between the main taskbar and a secondary one changes the window class.
+        if (tb.IsPrimary == _secondaryClass) SwitchWindow(tb);
+        if (_hwnd == IntPtr.Zero) return;
+
         if (!tb.Valid || !tb.OnScreen)
         {
             // Never guess a position: with no usable taskbar the old code fell back to (x, 0) — the
@@ -471,29 +526,15 @@ public sealed unsafe class Widget : IDisposable
 
         if (tb.Handle != _owner)
         {
-            // Explorer restarted: re-own the window to the new taskbar so it stays above it in z-order.
+            // Explorer restarted, or we moved to another monitor's taskbar.
             Log.Write($"Taskbar changed ({_owner:X} -> {tb.Handle:X}); re-owning.");
-            Native.SetWindowLongPtrW(_hwnd, -8 /* GWLP_HWNDPARENT */, tb.Handle);
-            _owner = tb.Handle;
-            // The new taskbar was created topmost above us; re-owning alone doesn't change z-order.
-            Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, 0, 0, 0, 0,
-                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
-            EnsureExplorerHook(tb.Handle);
+            Reown(tb.Handle);
             _placed = false;
         }
 
-        bool geometryChanged = MathF.Abs(tb.Scale - _scale) > 0.001f || tb.Rect.Height != _height || _ui == null;
-        if (!_tb.Valid || !_tb.OnScreen || tb.Rect.Top != _tb.Rect.Top) _placed = false;
+        if (!_tb.Valid || !_tb.OnScreen || tb.Rect.Top != _tb.Rect.Top || tb.Handle != _tb.Handle) _placed = false;
         _tb = tb;
-        if (geometryChanged)
-        {
-            int oldWidth = _width;
-            _scale = tb.Scale;
-            _height = tb.Rect.Height;
-            _overflow = (int)MathF.Ceiling(_options.OverflowTop * _scale);
-            Rebuild();
-            if (_width != oldWidth) WidgetOrder.Broadcast(); // neighbours must use our new width
-        }
+        bool geometryChanged = ApplyMetrics(tb);
 
         if (TaskbarLayout.IsFullscreenAppActive(tb))
         {
@@ -524,6 +565,49 @@ public sealed unsafe class Widget : IDisposable
         {
             StartAnim();     // glide to the new slot
         }
+    }
+
+    /// <summary>Owns the window to <paramref name="taskbar"/> so it stays above it in z-order.</summary>
+    void Reown(IntPtr taskbar)
+    {
+        Native.SetWindowLongPtrW(_hwnd, -8 /* GWLP_HWNDPARENT */, taskbar);
+        _owner = taskbar;
+        // A (re)created taskbar is topmost above us; re-owning alone doesn't change z-order.
+        Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, 0, 0, 0, 0,
+            Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+        EnsureExplorerHook(taskbar);
+    }
+
+    /// <summary>Adopts the taskbar's DPI and height. Returns true if the widget was rebuilt.</summary>
+    bool ApplyMetrics(in TaskbarInfo tb)
+    {
+        if (MathF.Abs(tb.Scale - _scale) <= 0.001f && tb.Rect.Height == _height && _ui != null) return false;
+        int oldWidth = _width;
+        _scale = tb.Scale;
+        _height = tb.Rect.Height;
+        _overflow = (int)MathF.Ceiling(_options.OverflowTop * _scale);
+        Rebuild();
+        if (_width != oldWidth) WidgetOrder.Broadcast(); // neighbours must use our new width
+        return true;
+    }
+
+    /// <summary>
+    /// Replaces the window with one of the other class (main ↔ secondary taskbar). The new window starts
+    /// hidden; the old one is destroyed, so its neighbours close the gap.
+    /// </summary>
+    void SwitchWindow(in TaskbarInfo tb)
+    {
+        var old = _hwnd;
+        bool hadCapture = old != IntPtr.Zero && Native.GetCapture() == old;
+        _tooltip.Hide();
+        _secondaryClass = !tb.IsPrimary;
+        CreateWindow(tb.Valid ? tb.Handle : IntPtr.Zero, resetInput: false);
+        if (_hwnd == IntPtr.Zero) { _hwnd = old; _secondaryClass = !_secondaryClass; return; } // keep the old one
+        Log.Write($"Switched to the {(_secondaryClass ? "secondary" : "main")} taskbar window class. {tb}");
+        if (hadCapture) Native.SetCapture(_hwnd);
+        if (old != IntPtr.Zero && Native.IsWindow(old)) Native.DestroyWindow(old); // ignored by WndProc: not _hwnd
+        _tb = default;
+        WidgetOrder.Broadcast();
     }
 
     void SetVisible(bool visible)
@@ -570,6 +654,14 @@ public sealed unsafe class Widget : IDisposable
         repaint |= Step(ref _pressAnim, _mouseDown && !_dragging ? 1 : 0, dt / 0.08f, ref active);
         for (int i = 0; i < _elemHover.Length; i++)
             repaint |= Step(ref _elemHover[i], i == _hoverIndex && !_dragging ? 1 : 0, dt / 0.14f, ref active);
+
+        if (_bubble && _bubbleAnim < 1)
+        {
+            _bubbleAnim = Math.Min(1, _bubbleAnim + dt / 0.16f);
+            Native.GetCursorPos(out var cur);
+            PaintBubble(cur);
+            if (_bubbleAnim < 1) active = true;
+        }
 
         if (repaint) Paint(); // also presents at the new position
         if (_frameRequested) active = true;
@@ -646,12 +738,13 @@ public sealed unsafe class Widget : IDisposable
         if (_mouseDown && !_dragging && _options.AllowReorder)
         {
             Native.GetCursorPos(out var p);
-            if (Math.Abs(p.X - _downScreenX) > 5 * _scale) BeginDrag();
+            bool sideways = Math.Abs(p.X - _downScreenX) > 5 * _scale;
+            bool lifted = _options.AllowDetach && _tb.Valid && p.Y < _tb.Rect.Top - DetachPx;
+            if (sideways || lifted) BeginDrag();
         }
         if (_dragging)
         {
-            Native.GetCursorPos(out var p);
-            DragTo(p.X);
+            DragMove();
             return;
         }
 
@@ -724,7 +817,9 @@ public sealed unsafe class Widget : IDisposable
         else handler();
     }
 
-    // ── Drag to reorder ─────────────────────────────────────────────────
+    // ── Drag: reorder, pick up, move between taskbars ───────────────────
+
+    int DetachPx => (int)((DetachMargin + _options.OverflowTop) * _scale);
 
     void BeginDrag()
     {
@@ -734,8 +829,38 @@ public sealed unsafe class Widget : IDisposable
         _lastPreview = null;
         _pressIndex = -1;
         Native.KillTimer(_hwnd, TimerTooltip);
+        Native.SetTimer(_hwnd, TimerDragKeys, 50, IntPtr.Zero); // Esc cancels (we never have keyboard focus)
         _tooltip.Hide();
         StartAnim();
+    }
+
+    /// <summary>Cursor moved while dragging (reported by whichever window holds the capture).</summary>
+    void DragMove()
+    {
+        Native.GetCursorPos(out var p);
+        if (_bubble)
+        {
+            if (TryTaskbarAt(p, out var target)) LandOn(target, p);
+            else MoveBubble(p);
+            return;
+        }
+
+        if (_options.AllowDetach && !_tb.Contains(p, DetachPx))
+        {
+            // Off our taskbar: straight onto a neighbouring monitor's taskbar, or up into the air.
+            if (TryTaskbarAt(p, out var other) && other.Handle != _tb.Handle) LandOn(other, p);
+            else EnterBubble(p);
+            return;
+        }
+        DragTo(p.X);
+    }
+
+    static bool TryTaskbarAt(Native.POINT p, out TaskbarInfo tb)
+    {
+        foreach (var t in TaskbarLayout.QueryAll())
+            if (t.Contains(p)) { tb = t; return true; }
+        tb = default;
+        return false;
     }
 
     void DragTo(int cursorX)
@@ -752,7 +877,7 @@ public sealed unsafe class Widget : IDisposable
         // Pick the insertion slot whose centre is nearest ours. Slots come from the deterministic
         // layout (not from where neighbours currently are mid-animation), so this can't flicker.
         var order = WidgetOrder.Read();
-        var others = TaskbarLayout.RunningWidgets().Where(w => w.Hwnd != _hwnd)
+        var others = TaskbarLayout.On(tb, TaskbarLayout.RunningWidgets()).Where(w => w.Hwnd != _hwnd)
             .OrderBy(w => IndexOrMax(order, w.Name)).ThenBy(w => w.Name, StringComparer.Ordinal).ToList();
 
         float myCenter = x + _width / 2f;
@@ -776,21 +901,202 @@ public sealed unsafe class Widget : IDisposable
 
     static int IndexOrMax(List<string> order, string name) { int i = order.IndexOf(name); return i < 0 ? int.MaxValue : i; }
 
+    /// <summary>Lifts the widget off the taskbar: it hides (neighbours close the gap) and a bubble follows the cursor.</summary>
+    void EnterBubble(Native.POINT p)
+    {
+        EnsureBubbleWindow();
+        if (_bubbleHwnd == IntPtr.Zero) { DragTo(p.X); return; } // no bubble: keep reordering
+        _bubble = true;
+        _bubbleAnim = 0;
+        _hoverIndex = -1;
+        _tooltip.Hide();
+
+        PaintBubble(p);
+        Native.ShowWindow(_bubbleHwnd, Native.SW_SHOWNOACTIVATE);
+        Native.SetWindowPos(_bubbleHwnd, Native.HWND_TOPMOST, 0, 0, 0, 0,
+            Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+        Native.SetCapture(_bubbleHwnd); // the bubble now reports moves and the release
+
+        Native.ShowWindow(_hwnd, Native.SW_HIDE);
+        _visible = false;
+        _lastPreview = null;
+        WidgetOrder.Broadcast();
+        StartAnim();
+    }
+
+    /// <summary>Drops the widget onto <paramref name="target"/> mid-drag: it reappears there under the cursor and claims a slot.</summary>
+    void LandOn(in TaskbarInfo target, Native.POINT p)
+    {
+        if (target.IsPrimary == _secondaryClass) SwitchWindow(target);
+        else if (target.Handle != _owner) Reown(target.Handle);
+        if (_hwnd == IntPtr.Zero) return;
+
+        Log.Debug($"landing on {target}");
+        _tb = target;
+        ApplyMetrics(target);
+        _y = target.Rect.Top - _overflow;
+        _dragOffset = _width / 2;
+        int maxX = target.RightEdge - _width;
+        _x = _targetX = Math.Clamp(p.X - _dragOffset, Math.Min(target.Rect.Left, maxX), maxX);
+        _placed = true;
+        Paint();
+        Native.ShowWindow(_hwnd, Native.SW_SHOWNOACTIVATE);
+        Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, 0, 0, 0, 0,
+            Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+        _visible = true;
+        Native.SetCapture(_hwnd);
+        HideBubble();
+
+        _lastPreview = null;
+        DragTo(p.X);            // saves the slot: neighbours on that taskbar make room
+        WidgetOrder.Broadcast(); // and the old taskbar's widgets close up
+    }
+
+    void HideBubble()
+    {
+        _bubble = false;
+        if (_bubbleHwnd != IntPtr.Zero) Native.ShowWindow(_bubbleHwnd, Native.SW_HIDE);
+    }
+
+    /// <summary>Esc, a lost capture, or releasing the bubble in mid-air: put everything back.</summary>
+    void CancelDrag()
+    {
+        if (!_dragging) return;
+        _mouseDown = false;
+        _mouseInside = false;
+        _pressIndex = _hoverIndex = -1;
+        EndDrag(commit: false);
+        Native.ReleaseCapture();
+        StartAnim();
+    }
+
     void EndDrag(bool commit)
     {
         if (!_dragging) return;
+        bool wasBubble = _bubble;
         _dragging = false;
-        if (!commit && _dragOriginalOrder != null) WidgetOrder.Save(_dragOriginalOrder);
+        Native.KillTimer(_hwnd, TimerDragKeys);
+        HideBubble();
+
+        if (commit && !wasBubble)
+        {
+            // Dropped on a taskbar: that's now home (null = main taskbar).
+            string? device = _tb.IsPrimary ? null : _tb.Device;
+            if (device != _device)
+            {
+                _device = device;
+                WidgetPlacement.Set(_name, device);
+                Log.Write($"Moved to {_tb}");
+            }
+        }
+        else if (_dragOriginalOrder != null)
+        {
+            WidgetOrder.Save(_dragOriginalOrder); // cancelled: the old order, and Relayout takes us home
+        }
         _dragOriginalOrder = null;
         _lastPreview = null;
         WidgetOrder.Broadcast();
-        Relayout(); // glide into the final slot
+        Relayout(); // glide into the final slot (switching taskbar/window class back if cancelled)
+    }
+
+    // ── Drag bubble ─────────────────────────────────────────────────────
+
+    void EnsureBubbleWindow()
+    {
+        if (_bubbleHwnd != IntPtr.Zero && Native.IsWindow(_bubbleHwnd)) return;
+        _bubbleHwnd = Win32Window.Create(BubbleClassPrefix + _name,
+            Native.WS_EX_LAYERED | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TOPMOST | Native.WS_EX_NOACTIVATE,
+            IntPtr.Zero, BubbleProc);
+    }
+
+    void MoveBubble(Native.POINT p)
+    {
+        int size = _bubbleSurface.Width;
+        Native.SetWindowPos(_bubbleHwnd, IntPtr.Zero, p.X - size / 2, p.Y - size / 2, 0, 0,
+            Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
+    }
+
+    void PaintBubble(Native.POINT p)
+    {
+        if (_bubbleHwnd == IntPtr.Zero) return;
+        var theme = Theme.Current;
+        float s = _scale;
+        int size = (int)MathF.Ceiling(BubbleWindow * s);
+        float c = size / 2f, e = Ease(_bubbleAnim);
+        float r = BubbleRadius * s * (0.86f + 0.14f * e);
+
+        _bubbleSurface.EnsureSize(size, size);
+        _bubbleSurface.Begin(hitAlpha: false);
+        for (int i = 5; i >= 1; i--) // soft drop shadow
+            _bubbleSurface.FillEllipse(c, c + 2 * s, r + i * 1.6f * s, r + i * 1.6f * s, Color.Argb((byte)(10 * e), 0, 0, 0));
+        _bubbleSurface.FillEllipse(c, c, r, r, theme.TooltipBackground);
+        float hb = 0.5f * MathF.Max(1, MathF.Round(s));
+        _bubbleSurface.StrokeEllipse(c, c, r - hb, r - hb, theme.TooltipBorder, hb * 2);
+
+        var g = new Graphics(s, theme) { Surface = _bubbleSurface };
+        g.OriginX = g.OriginY = MathF.Round(c - BubbleIcon * s / 2);
+        try { DrawBubbleIcon(g, BubbleIcon, 0.4f + 0.6f * e); }
+        catch (Exception ex) { Log.Write($"Bubble icon failed: {ex.Message}"); }
+        _bubbleSurface.End();
+
+        var pos = new Native.POINT { X = p.X - size / 2, Y = p.Y - size / 2 };
+        var sz = new Native.SIZE { cx = size, cy = size };
+        var src = new Native.POINT();
+        var blend = new Native.BLENDFUNCTION { SourceConstantAlpha = 255, AlphaFormat = 1 };
+        Native.UpdateLayeredWindow(_bubbleHwnd, IntPtr.Zero, &pos, &sz, _bubbleSurface.Hdc, &src, 0, &blend, Native.ULW_ALPHA);
+    }
+
+    void DrawBubbleIcon(Graphics g, float size, float opacity)
+    {
+        if (_options.DrawIcon != null) { _options.DrawIcon(g, size); return; }
+
+        var img = _options.Icon ?? _elements.FirstOrDefault(el => el.Image != null)?.Image;
+        if (img != null)
+        {
+            var (w, h) = img.NaturalSize;
+            float k = size / Math.Max(1, Math.Max(w, h));
+            g.Image(img, (size - w * k) / 2, (size - h * k) / 2, w * k, h * k, opacity);
+            return;
+        }
+
+        string letter = char.ToUpperInvariant(_name[0]).ToString();
+        var style = new TextStyle(16, 600);
+        var (tw, th) = g.MeasureText(letter, style);
+        g.Text(letter, (size - tw) / 2, (size - th) / 2, style, g.Theme.Text.WithOpacity(opacity));
+    }
+
+    IntPtr BubbleProc(IntPtr hwnd, uint msg, IntPtr w, IntPtr l)
+    {
+        switch (msg)
+        {
+            case Native.WM_MOUSEMOVE:
+                if (_dragging) DragMove();
+                return 0;
+            case Native.WM_LBUTTONUP:
+                CancelDrag(); // released in mid-air: back to where it started
+                Native.ReleaseCapture();
+                return 0;
+            case Native.WM_MOUSEACTIVATE: return Native.MA_NOACTIVATE;
+            case Native.WM_CAPTURECHANGED:
+                if (l != hwnd && l != _hwnd && _bubble) CancelDrag();
+                return 0;
+            case Native.WM_SETCURSOR:
+                Native.SetCursor(Native.LoadCursorW(IntPtr.Zero, Native.IDC_SIZEALL));
+                return 1;
+            case Native.WM_DESTROY:
+                if (hwnd == _bubbleHwnd) { _bubbleHwnd = IntPtr.Zero; _bubble = false; }
+                return 0;
+        }
+        return Native.DefWindowProcW(hwnd, msg, w, l);
     }
 
     // ── Window procedure ────────────────────────────────────────────────
 
     IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr w, IntPtr l)
     {
+        // A window being created, or an old one replaced by SwitchWindow: not ours to handle.
+        if (hwnd != _hwnd) return Native.DefWindowProcW(hwnd, msg, w, l);
+
         if (msg == WidgetOrder.RepositionMessage || (msg == _taskbarCreatedMsg && _taskbarCreatedMsg != 0))
         {
             RequestRelayout();
@@ -823,6 +1129,11 @@ public sealed unsafe class Widget : IDisposable
                 if (id == TimerAnim) AnimTick();
                 else if (id == TimerSafety) Relayout(); // self-heal anything a missed event left behind
                 else if (id == TimerTooltip) { Native.KillTimer(hwnd, TimerTooltip); ShowTooltip(); }
+                else if (id == TimerDragKeys)
+                {
+                    if (!_dragging) Native.KillTimer(hwnd, TimerDragKeys);
+                    else if (Native.GetAsyncKeyState(Native.VK_ESCAPE) < 0) CancelDrag();
+                }
                 else if (_timers.TryGetValue(id, out var t))
                 {
                     if (t.Once) ClearTimer(id);
@@ -839,7 +1150,7 @@ public sealed unsafe class Widget : IDisposable
             case Native.WM_RBUTTONDOWN: return 0;
             case Native.WM_MOUSEACTIVATE: return Native.MA_NOACTIVATE;
             case Native.WM_CAPTURECHANGED:
-                if (l != hwnd)
+                if (l != hwnd && (l != _bubbleHwnd || _bubbleHwnd == IntPtr.Zero))
                 {
                     if (_dragging) EndDrag(commit: false);
                     if (_mouseDown) { _mouseDown = false; _pressIndex = -1; StartAnim(); }

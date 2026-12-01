@@ -1,6 +1,7 @@
 using TaskbarWidget;
 
-// A counter widget: click to increment, right-click to reset, drag to reorder.
+// A counter widget: click to increment, right-click to reset, drag to reorder,
+// drag up off the taskbar to move it to another monitor.
 int count = 0;
 Widget? widget = null;
 
@@ -17,7 +18,18 @@ widget = new Widget("Demo", ui =>
     ui.Text($"{count}", new TextStyle(14, 600));
     ui.Tooltip("Demo widget", $"Count: {count}\nRight-click to reset · drag to reorder");
     ui.OnRightClick(() => { count = 0; widget!.Invalidate(); });
-}, new WidgetOptions { Menu = m => m.Item("Reset", () => { count = 0; widget!.Invalidate(); }) });
+}, new WidgetOptions
+{
+    Menu = m => m.Item("Reset", () => { count = 0; widget!.Invalidate(); }),
+    // Shown in the bubble when the widget is dragged off the taskbar (to move it to another monitor).
+    DrawIcon = (g, size) =>
+    {
+        g.FillCircle(size / 2, size / 2, size / 2 - 2, g.Theme.Accent);
+        var style = new TextStyle(13, 700);
+        var (w, h) = g.MeasureText($"{count}", style);
+        g.Text($"{count}", (size - w) / 2, (size - h) / 2, style, Color.White);
+    },
+});
 
 widget.Show();
 Widget.Run();

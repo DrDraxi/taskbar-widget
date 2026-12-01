@@ -5,6 +5,7 @@ A tiny toolkit for putting your own widgets on the Windows 11 taskbar. Rendering
 - **Looks native**: anti-aliased shapes and text, Windows 11 hover pill, rounded tooltips with a soft shadow, dark-mode context menus. It follows the taskbar's light/dark setting live.
 - **Lightweight**: no runtime to unpack, no timers while idle, event-driven repositioning. Typical widget: ~7 MB private memory and 0 % CPU at idle.
 - **Robust positioning**: several widget processes share the taskbar without fighting. See [How positioning works](#how-positioning-works).
+- **Multi-monitor**: drag a widget up off the taskbar and it becomes a bubble you can drop onto another monitor's taskbar.
 - **Batteries included**: drag-to-reorder, tooltips, timers, right-click menu, WinHTTP client, JSON config helper, start-with-Windows.
 
 ## Quick start
@@ -58,7 +59,17 @@ ui.Custom(40, 8, (g, state) =>
 | `Resumed` | Event raised after the PC wakes from sleep |
 | `Widget.Run()` / `Widget.Exit()` | Message loop / quit |
 
-`WidgetOptions`: `AllowReorder` (default `true`), `SingleInstance` (default `true`), `MenuModifier` (default `Shift`), `OverflowTop` (DIPs of drawing room above the taskbar, default 0), `Menu` (adds items to the right-click menu; **Exit** is always appended).
+`WidgetOptions`:
+
+| Option | |
+|---|---|
+| `AllowReorder` | Drag sideways to reorder (default `true`) |
+| `AllowDetach` | Drag up off the taskbar to pick the widget up and drop it on any taskbar (default `true`) |
+| `Icon` / `DrawIcon` | What the drag bubble shows: an image, or your own drawing into a `size`×`size` box. Default: the first `ui.Image`, else the name's first letter |
+| `SingleInstance` | Exit if this widget is already running (default `true`) |
+| `MenuModifier` | Modifier + right-click that always opens the menu (default `Shift`) |
+| `OverflowTop` | DIPs of drawing room above the taskbar (default 0) |
+| `Menu` | Adds items to the right-click menu; **Exit** is always appended |
 
 Right-click runs the element's or widget's `OnRightClick` handler if there is one, and opens the menu otherwise. **Shift+right-click** always opens the menu; pick a different modifier with `MenuModifier` (`Ctrl`, `Alt` or `None`). `Input.Shift` / `Input.Ctrl` / `Input.Alt` tell a handler which modifiers are held.
 
@@ -103,6 +114,14 @@ Widgets are packed right-to-left from the left edge of the notification area. Ea
 5. **Shared-file safety.** Order-file writes happen under a cross-process mutex with atomic replace, because widgets usually all start at login at the same moment.
 
 Drag a widget to reorder. The new order is saved as you drag and the neighbours slide out of the way.
+
+### Multiple monitors
+
+Drag a widget up off the taskbar and it turns into a round bubble showing its icon. Move the bubble onto any taskbar (another monitor's too, when Windows shows taskbars on all displays) and it turns back into the widget, with that taskbar's widgets making room. Release to drop it there. Releasing the bubble anywhere else, or pressing Esc, puts it back where it was.
+
+- Each taskbar has its own row, packed from its right edge (the tray on the main taskbar, the clock on others). The order file is shared; each row uses the relative order of its own widgets.
+- The chosen monitor is remembered per widget in `%LOCALAPPDATA%\TaskbarWidget\widget-placement.json`. If that monitor goes away the widget moves to the main taskbar after a few seconds, and goes back when the monitor returns.
+- Widgets on a secondary taskbar use a different window class (`TaskbarWidgetS_<name>`). Widgets built on older versions of the library don't know it, so they keep packing the main taskbar correctly and never leave a gap for them. Only rebuilt widgets can be moved, though.
 
 Widgets built on older versions of this library still interoperate (same order file, window class prefix and broadcast message), but they keep their old positioning bugs until they're rebuilt.
 

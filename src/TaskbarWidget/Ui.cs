@@ -32,7 +32,7 @@ public sealed class Ui
 
     /// <summary>An image drawn at the given size (DIPs). Resampled with high quality at the exact pixel size.</summary>
     public Element Image(WidgetImage image, float width, float height, float opacity = 1f) =>
-        Add(new Element(width, height, (g, _) => g.Image(image, 0, 0, width, height, opacity)));
+        Add(new Element(width, height, (g, _) => g.Image(image, 0, 0, width, height, opacity)) { Image = image });
 
     /// <summary>A custom-drawn element of a fixed size.</summary>
     public Element Custom(float width, float height, Action<Graphics, ElementState> draw) =>
@@ -62,6 +62,7 @@ public sealed class Element
     internal Action? Click, RightClick;
     internal string? TipTitle, TipBody;
     internal float X; // assigned by layout (DIPs from content origin)
+    internal WidgetImage? Image; // set for Ui.Image elements (fallback icon for the drag bubble)
 
     internal Element(float w, float h, Action<Graphics, ElementState>? draw) { Width = w; Height = h; Draw = draw; }
 

@@ -35,7 +35,7 @@ internal static unsafe class Native
     public const uint MONITOR_DEFAULTTONEAREST = 2;
     public const uint ULW_ALPHA = 2;
     public const uint TME_LEAVE = 2;
-    public const int IDC_ARROW = 32512, IDC_SIZEWE = 32644, IDC_HAND = 32649;
+    public const int IDC_ARROW = 32512, IDC_SIZEWE = 32644, IDC_SIZEALL = 32646, IDC_HAND = 32649;
 
     public const uint EVENT_SYSTEM_FOREGROUND = 0x0003, EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
     public const uint WINEVENT_OUTOFCONTEXT = 0, WINEVENT_SKIPOWNPROCESS = 2;
@@ -84,6 +84,9 @@ internal static unsafe class Native
 
     [StructLayout(LayoutKind.Sequential)]
     public struct MONITORINFO { public uint cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFOEXW { public uint cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; public fixed char szDevice[32]; }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
@@ -136,6 +139,7 @@ internal static unsafe class Native
     [DllImport(U, ExactSpelling = true)] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
     [DllImport(U, ExactSpelling = true)] public static extern IntPtr MonitorFromRect(RECT* rect, uint flags);
     [DllImport(U, ExactSpelling = true)] public static extern bool GetMonitorInfoW(IntPtr mon, MONITORINFO* mi);
+    [DllImport(U, ExactSpelling = true, EntryPoint = "GetMonitorInfoW")] public static extern bool GetMonitorInfoExW(IntPtr mon, MONITORINFOEXW* mi);
     [DllImport(U, ExactSpelling = true)] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport(U, ExactSpelling = true)] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
 
@@ -151,6 +155,7 @@ internal static unsafe class Native
     [DllImport(U, ExactSpelling = true)] public static extern IntPtr LoadCursorW(IntPtr inst, IntPtr name);
     [DllImport(U, ExactSpelling = true)] public static extern IntPtr SetCursor(IntPtr cursor);
     [DllImport(U, ExactSpelling = true)] public static extern short GetKeyState(int vk);
+    [DllImport(U, ExactSpelling = true)] public static extern short GetAsyncKeyState(int vk);
 
     [DllImport(U, ExactSpelling = true)] public static extern IntPtr SetTimer(IntPtr hwnd, IntPtr id, uint ms, IntPtr proc);
     [DllImport(U, ExactSpelling = true)] public static extern bool KillTimer(IntPtr hwnd, IntPtr id);
