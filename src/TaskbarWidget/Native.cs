@@ -88,6 +88,18 @@ internal static unsafe class Native
     [StructLayout(LayoutKind.Sequential)]
     public struct MONITORINFOEXW { public uint cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; public fixed char szDevice[32]; }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DISPLAY_DEVICEW
+    {
+        public uint cb;
+        public fixed char DeviceName[32];
+        public fixed char DeviceString[128];
+        public uint StateFlags;
+        public fixed char DeviceID[128];
+        public fixed char DeviceKey[128];
+    }
+    public const uint EDD_GET_DEVICE_INTERFACE_NAME = 1;
+
     [StructLayout(LayoutKind.Sequential)]
     public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
 
@@ -141,6 +153,7 @@ internal static unsafe class Native
     [DllImport(U, ExactSpelling = true)] public static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
     [DllImport(U, ExactSpelling = true)] public static extern bool GetMonitorInfoW(IntPtr mon, MONITORINFO* mi);
     [DllImport(U, ExactSpelling = true, EntryPoint = "GetMonitorInfoW")] public static extern bool GetMonitorInfoExW(IntPtr mon, MONITORINFOEXW* mi);
+    [DllImport(U, ExactSpelling = true, CharSet = CharSet.Unicode)] public static extern bool EnumDisplayDevicesW(string? device, uint index, DISPLAY_DEVICEW* dd, uint flags);
     [DllImport(U, ExactSpelling = true)] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport(U, ExactSpelling = true)] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
 

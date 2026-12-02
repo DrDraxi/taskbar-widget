@@ -60,20 +60,58 @@ internal static unsafe class TaskbarLayout
     // ── Taskbar ─────────────────────────────────────────────────────────
 
     /// <summary>
-    /// The taskbar on the monitor named <paramref name="device"/>, or the main taskbar when
-    /// <paramref name="device"/> is null or that monitor has no taskbar (unplugged, or taskbars
-    /// aren't shown on all displays).
+    /// The taskbar on the widget's home monitor, or the main taskbar when <paramref name="home"/> is null.
+    /// <paramref name="found"/> is false when that monitor has no taskbar right now (turned off, unplugged,
+    /// or taskbars aren't shown on all displays); the main taskbar is returned then.
     /// </summary>
-    public static TaskbarInfo Query(string? device = null)
+    /// <remarks>
+    /// The monitor is matched by its hardware id, not its <c>\\.\DISPLAYn</c> name: Windows can hand out a
+    /// new name when a monitor goes off and comes back, which used to strand widgets on the main taskbar.
+    /// </remarks>
+    public static TaskbarInfo Query(WidgetHome? home, out bool found)
     {
         var primary = Describe(Native.FindWindowW("Shell_TrayWnd", null), isPrimary: true);
-        if (device == null || primary.Device == device) return primary;
-        foreach (var h in SecondaryTaskbars())
+        found = true;
+        if (home is not { } h) return primary;
+        if (Matches(primary, h)) return primary;
+        foreach (var hwnd in SecondaryTaskbars())
         {
-            var info = Describe(h, isPrimary: false);
-            if (info.Device == device) return info; // even if momentarily invalid: hide rather than jump monitors
+            var info = Describe(hwnd, isPrimary: false);
+            if (Matches(info, h)) return info; // even if momentarily invalid: hide rather than jump monitors
         }
+        found = false;
         return primary;
+    }
+
+    public static TaskbarInfo Query(WidgetHome? home = null) => Query(home, out _);
+
+    static bool Matches(in TaskbarInfo tb, WidgetHome home)
+    {
+        if (tb.Device == null) return false;
+        if (home.MonitorId == null) return tb.Device == home.Device; // placed by an older version
+        var id = MonitorId(tb.Device);
+        return id != null ? id == home.MonitorId : tb.Device == home.Device;
+    }
+
+    /// <summary>
+    /// Stable hardware id of the monitor shown on display <paramref name="device"/> (its device interface path,
+    /// e.g. <c>\\?\DISPLAY#AOC3202#5&amp;a06caa8&amp;0&amp;UID4352#{…}</c>; the UID part tells identical models apart).
+    /// </summary>
+    public static string? MonitorId(string? device)
+    {
+        if (string.IsNullOrEmpty(device)) return null;
+        var dd = new Native.DISPLAY_DEVICEW { cb = (uint)sizeof(Native.DISPLAY_DEVICEW) };
+        for (uint i = 0; i < 4; i++)
+        {
+            if (!Native.EnumDisplayDevicesW(device, i, &dd, Native.EDD_GET_DEVICE_INTERFACE_NAME)) break;
+            const uint DISPLAY_DEVICE_ACTIVE = 1;
+            if ((dd.StateFlags & DISPLAY_DEVICE_ACTIVE) == 0) continue;
+            var id = new string(dd.DeviceID);
+            int nul = id.IndexOf('\0');
+            if (nul >= 0) id = id[..nul];
+            if (id.Length > 0) return id;
+        }
+        return null;
     }
 
     /// <summary>All taskbars: the main one first, then one per additional monitor.</summary>
@@ -349,37 +387,60 @@ internal static class WidgetOrder
     }
 }
 
+/// <summary>A widget's home monitor: its display name when it was placed, and the monitor's hardware id.</summary>
+internal readonly record struct WidgetHome(string Device, string? MonitorId);
+
 /// <summary>
-/// Which monitor each widget lives on, persisted at %LOCALAPPDATA%\TaskbarWidget\widget-placement.json
-/// as <c>{ "Name": "\\\\.\\DISPLAY2" }</c>. Widgets on the main taskbar have no entry. A separate file
-/// from the order so older library versions, which only read the order file, are unaffected.
+/// Which monitor each widget lives on, persisted at %LOCALAPPDATA%\TaskbarWidget\widget-placement.json:
+/// <code>
+/// {
+///   "Claude": "\\\\.\\DISPLAY2",
+///   "_monitors": { "Claude": "\\\\?\\DISPLAY#AOC3202#5&amp;a06caa8&amp;0&amp;UID4352#{…}" }
+/// }
+/// </code>
+/// Widgets on the main taskbar have no entry. The device strings are the format earlier versions read and
+/// write; they skip the <c>_monitors</c> object, and when one of them rewrites the file the ids are lost
+/// and simply recorded again. A separate file from the order so versions that only read the order file
+/// are unaffected.
 /// </summary>
 internal static class WidgetPlacement
 {
     static readonly string FilePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TaskbarWidget", "widget-placement.json");
 
-    static Dictionary<string, string> ReadAll()
+    const string MonitorsKey = "_monitors";
+
+    // Keeps the monitor ids readable: "&" is written as is, not escaped. The file is only read by us.
+    static readonly System.Text.Encodings.Web.JavaScriptEncoder Relaxed =
+        System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
+
+    static Dictionary<string, WidgetHome> ReadAll()
     {
-        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        var map = new Dictionary<string, WidgetHome>(StringComparer.Ordinal);
         try
         {
             if (!File.Exists(FilePath)) return map;
             using var doc = JsonDocument.Parse(File.ReadAllBytes(FilePath));
-            if (doc.RootElement.ValueKind == JsonValueKind.Object)
-                foreach (var p in doc.RootElement.EnumerateObject())
-                    if (p.Value.ValueKind == JsonValueKind.String && p.Value.GetString() is { Length: > 0 } d)
-                        map[p.Name] = d;
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return map;
+            root.TryGetProperty(MonitorsKey, out var monitors);
+            foreach (var p in root.EnumerateObject())
+            {
+                if (p.Value.ValueKind != JsonValueKind.String || p.Value.GetString() is not { Length: > 0 } device) continue;
+                string? id = monitors.ValueKind == JsonValueKind.Object && monitors.TryGetProperty(p.Name, out var m)
+                    && m.ValueKind == JsonValueKind.String && m.GetString() is { Length: > 0 } s ? s : null;
+                map[p.Name] = new WidgetHome(device, id);
+            }
         }
         catch { }
         return map;
     }
 
-    /// <summary>The monitor device the widget was placed on, or null for the main taskbar.</summary>
-    public static string? Get(string name) => ReadAll().TryGetValue(name, out var d) ? d : null;
+    /// <summary>The widget's home monitor, or null for the main taskbar.</summary>
+    public static WidgetHome? Get(string name) => ReadAll().TryGetValue(name, out var h) ? h : null;
 
-    /// <summary>Remembers the widget's monitor (null = main taskbar).</summary>
-    public static void Set(string name, string? device)
+    /// <summary>Remembers the widget's home monitor (null = main taskbar).</summary>
+    public static void Set(string name, WidgetHome? home)
     {
         try
         {
@@ -389,16 +450,17 @@ internal static class WidgetPlacement
             {
                 try { owned = mutex.WaitOne(2000); } catch (AbandonedMutexException) { owned = true; }
                 var map = ReadAll();
-                if (device == null ? !map.Remove(name) : map.TryGetValue(name, out var cur) && cur == device) return;
-                if (device != null) map[name] = device;
+                if (home is not { } h ? !map.Remove(name) : map.TryGetValue(name, out var cur) && cur == h) return;
+                if (home is { } nh) map[name] = nh;
 
                 Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-                var sb = new StringBuilder("{\n");
-                int i = 0;
-                foreach (var (k, v) in map.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-                    sb.Append("  \"").Append(JsonEncodedText.Encode(k).ToString()).Append("\": \"")
-                      .Append(JsonEncodedText.Encode(v).ToString()).Append(++i < map.Count ? "\",\n" : "\"\n");
-                sb.Append('}');
+                static string Q(string v) => "\"" + JsonEncodedText.Encode(v, Relaxed).ToString() + "\"";
+                var entries = map.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToList();
+                var lines = entries.Select(kv => $"  {Q(kv.Key)}: {Q(kv.Value.Device)}").ToList();
+                var ids = entries.Where(kv => kv.Value.MonitorId != null)
+                                 .Select(kv => $"    {Q(kv.Key)}: {Q(kv.Value.MonitorId!)}").ToList();
+                if (ids.Count > 0) lines.Add($"  {Q(MonitorsKey)}: {{\n{string.Join(",\n", ids)}\n  }}");
+                var sb = new StringBuilder("{\n").Append(string.Join(",\n", lines)).Append("\n}");
 
                 var tmp = $"{FilePath}.{Environment.ProcessId}.tmp";
                 File.WriteAllText(tmp, sb.ToString());

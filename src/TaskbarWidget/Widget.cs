@@ -113,7 +113,8 @@ public sealed unsafe class Widget : IDisposable
     bool _frameRequested;
 
     // Placement
-    string? _device;          // monitor the widget lives on (null = main taskbar), from WidgetPlacement
+    WidgetHome? _home;        // monitor the widget lives on (null = main taskbar), from WidgetPlacement
+    bool _displaced;          // that monitor has no taskbar right now, so we sit on the main one
     bool _secondaryClass;     // the window uses TaskbarLayout.SecondaryClassPrefix
     long _homeMissingSince;   // our monitor's taskbar vanished at this tick (0 = it's there)
     TaskbarInfo _tb;
@@ -175,9 +176,9 @@ public sealed unsafe class Widget : IDisposable
         EnsureProcessInit();
         All.Add(this);
         WidgetOrder.EnsureRegistered(_name);
-        _device = WidgetPlacement.Get(_name);
+        _home = WidgetPlacement.Get(_name);
 
-        var tb = TaskbarLayout.Query(_device);
+        var tb = TaskbarLayout.Query(_home);
         _secondaryClass = !tb.IsPrimary;
         CreateWindow(tb.Valid ? tb.Handle : IntPtr.Zero);
         if (_hwnd == IntPtr.Zero) throw new InvalidOperationException("Could not create the widget window");
@@ -388,7 +389,7 @@ public sealed unsafe class Widget : IDisposable
         if (_closing || _disposed || (_hwnd != IntPtr.Zero && Native.IsWindow(_hwnd))) return;
         Log.Write("Widget window was destroyed (explorer restart?); recreating.");
         HideBubble();
-        var tb = TaskbarLayout.Query(_device);
+        var tb = TaskbarLayout.Query(_home);
         _secondaryClass = !tb.IsPrimary;
         CreateWindow(tb.Valid ? tb.Handle : IntPtr.Zero);
         if (_hwnd == IntPtr.Zero) return; // watchdog retries
@@ -515,16 +516,25 @@ public sealed unsafe class Widget : IDisposable
         _relayoutPending = 0;
         if (_hwnd == IntPtr.Zero || _closing || _dragging || _phase == BubblePhase.Fly) return; // the fly re-runs us when it lands
 
-        var tb = TaskbarLayout.Query(_device);
-        if (_device != null && tb.Device != _device)
+        var tb = TaskbarLayout.Query(_home, out bool found);
+        if (!found)
         {
-            // Our monitor's taskbar is gone. Give it a few seconds (explorer restarts recreate the main
-            // taskbar first), then fall back to the main taskbar until it comes back.
+            // Our monitor's taskbar is gone (monitor off or unplugged). Give it a few seconds (explorer restarts
+            // recreate the main taskbar first), then sit on the main taskbar until it comes back. _home is kept,
+            // so the safety timer brings us back as soon as that monitor's taskbar reappears.
             long now = Environment.TickCount64;
             if (_homeMissingSince == 0) _homeMissingSince = now;
             if (now - _homeMissingSince < 5000) { SetVisible(false); return; }
+            if (!_displaced) Log.Write($"Home monitor {_home?.Device} has no taskbar; using the main one until it's back.");
+            _displaced = true;
         }
-        else _homeMissingSince = 0;
+        else
+        {
+            if (_displaced) Log.Write($"Home monitor is back: {tb}");
+            _homeMissingSince = 0;
+            _displaced = false;
+            RefreshHome(tb);
+        }
 
         // Moving between the main taskbar and a secondary one changes the window class.
         if (tb.IsPrimary == _secondaryClass) SwitchWindow(tb);
@@ -1097,7 +1107,7 @@ public sealed unsafe class Widget : IDisposable
             else
             {
                 if (_dragOriginalOrder != null) WidgetOrder.Save(_dragOriginalOrder);
-                dest = TaskbarLayout.Query(_device);
+                dest = TaskbarLayout.Query(_home);
             }
             _dragOriginalOrder = null;
             _lastPreview = null;
@@ -1106,7 +1116,9 @@ public sealed unsafe class Widget : IDisposable
         }
 
         if (_phase != BubblePhase.Merge) HideBubble(); // a merge finishes on its own, following the widget
-        if (commit && !wasBubble) SetHome(_tb); // dropped on a taskbar: that's now home
+        // Dropped on a taskbar: that's now home. Not while displaced: reordering on the main taskbar while our
+        // monitor is off mustn't forget that monitor.
+        if (commit && !wasBubble && !_displaced) SetHome(_tb);
         else if (_dragOriginalOrder != null)
             WidgetOrder.Save(_dragOriginalOrder); // cancelled: the old order, and Relayout takes us home
         _dragOriginalOrder = null;
@@ -1117,11 +1129,29 @@ public sealed unsafe class Widget : IDisposable
 
     void SetHome(in TaskbarInfo tb)
     {
-        string? device = tb.IsPrimary ? null : tb.Device; // null = main taskbar
-        if (device == _device) return;
-        _device = device;
-        WidgetPlacement.Set(_name, device);
+        WidgetHome? home = tb.IsPrimary || tb.Device == null ? null // null = main taskbar
+            : new WidgetHome(tb.Device, TaskbarLayout.MonitorId(tb.Device));
+        _displaced = false;
+        _homeMissingSince = 0;
+        if (home == _home) return;
+        _home = home;
+        WidgetPlacement.Set(_name, home);
         Log.Write($"Moved to {tb}");
+    }
+
+    /// <summary>
+    /// Keeps the saved home current once we're on it: records the monitor id for placements made by older
+    /// versions, and follows the monitor when Windows renames its display (DISPLAY2 → DISPLAY3).
+    /// </summary>
+    void RefreshHome(in TaskbarInfo tb)
+    {
+        if (_home is not { } h || tb.Device == null || !tb.Valid) return;
+        var id = h.MonitorId ?? TaskbarLayout.MonitorId(tb.Device);
+        if (tb.Device == h.Device && id == h.MonitorId) return;
+        var updated = new WidgetHome(tb.Device, id);
+        Log.Write($"Home monitor {h.Device} is now {updated.Device} ({updated.MonitorId ?? "no id"}).");
+        _home = updated;
+        WidgetPlacement.Set(_name, updated);
     }
 
     // ── Drag bubble ─────────────────────────────────────────────────────
